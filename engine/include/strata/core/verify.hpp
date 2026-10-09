@@ -231,6 +231,20 @@ public:
     void set_handoff_flags(uint32_t* in_host, uint32_t* in_dev, uint32_t* out_host, uint32_t* out_dev) {
         hflag_in_h_ = in_host; hflag_in_d_ = in_dev; hflag_out_h_ = out_host; hflag_out_d_ = out_dev;
     }
+    /// LAYER SPLIT ACROSS PROCESSES (a stage per machine): this stage's earlier layers run in another process.
+    /// Before each window `run` asks `prev_run` for the window's hand-off rows - (T, tokens, pos0, rows, err), T x
+    /// handoff_floats() floats written to `rows`, the host side of `handoff_in` - and `commit` passes its count to
+    /// `prev_commit`.  Set with set_stage(layer_begin > 0, ...).  Batch windows and pipelined windows do not apply.
+    void set_remote_prev(std::function<bool(int, const int32_t*, int64_t, float*, std::string&)> prev_run,
+                         std::function<bool(int, std::string&)> prev_commit, float* handoff_in_host) {
+        prev_run_ = std::move(prev_run);
+        prev_commit_ = std::move(prev_commit);
+        hand_in_host_ = handoff_in_host;
+    }
+    /// The host side of the hand-off this stage writes (set_stage's `handoff_out`), for a later stage in another
+    /// process: valid after `run` returns, T x handoff_floats() floats.
+    void set_handoff_out_host(const float* host) { hand_out_host_ = host; }
+    const float* handoff_out_host() const { return hand_out_host_; }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
@@ -680,6 +694,10 @@ private:
     /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
     bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
+    std::function<bool(int, const int32_t*, int64_t, float*, std::string&)> prev_run_;
+    std::function<bool(int, std::string&)> prev_commit_;
+    float* hand_in_host_ = nullptr;
+    const float* hand_out_host_ = nullptr;
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
 #ifdef STRATA_WITH_LOOP

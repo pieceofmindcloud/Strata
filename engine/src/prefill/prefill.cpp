@@ -1817,6 +1817,7 @@ Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() {
     clear_taps();
     release();
+    if (remote_rows_ != nullptr) cudaFreeHost(remote_rows_);
 }
 
 bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err) {
@@ -2509,7 +2510,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     cudaGetDevice(&m.device);
     if (stage_le_ < 0) stage_le_ = g.n_layers;
-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
+    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ >= g.n_layers && next_ != nullptr)) {
+        // (an earlier stage without `next` hands its rows to another process: remote_next, checked by run)
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
@@ -8113,6 +8115,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             continue;
         }
 #endif
+        if (next_ == nullptr && remote_next) {
+            // a stage per process: this chunk's rows go to the next stage's process, which reads them before
+            // this stage reads the next chunk (the call returns once they are sent)
+            if (!remote_rows(T, err)) return false;
+            if (cudaMemcpyAsync(remote_rows_, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: the remote hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            if (!remote_next(remote_rows_, T, p0, err)) return false;
+            continue;
+        }
         if (next_ != nullptr) {
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
@@ -10186,6 +10200,22 @@ bool Prefill::reserve_uploads(int64_t T) {
     return ok;
 }
 
+int64_t Prefill::handoff_floats() { return D; }
+
+bool Prefill::remote_rows(int64_t T, std::string& err) {
+    if (T <= remote_rows_cap_) return true;
+    if (remote_rows_ != nullptr) cudaFreeHost(remote_rows_);
+    remote_rows_ = nullptr;
+    remote_rows_cap_ = 0;
+    if (cudaHostAlloc((void**) &remote_rows_, (size_t) T * D * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "prefill: the remote hand-off buffer allocation failed";
+        return false;
+    }
+    remote_rows_cap_ = T;
+    return true;
+}
+
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
@@ -10209,6 +10239,24 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         return ok;
     }
 #endif
+    if (impl_->g != nullptr && stage_le_ >= 0 && stage_le_ < impl_->g->n_layers && next_ == nullptr && !remote_next) {
+        err = "prefill: an earlier stage needs the next stage (set_stage) or remote_next";
+        return false;
+    }
+    if (remote_prev && stage_lb_ > 0) {
+        // a stage per process: the earlier stage reads each chunk in its process and hands its rows here
+        const int64_t step = std::max<int64_t>(1, chunk());
+        for (int64_t c0 = 0; c0 < n; c0 += step) {
+            const int64_t T = std::min(step, n - c0);
+            if (!remote_rows(T, err) || !remote_prev(tokens + c0, T, pos0 + c0, remote_rows_, err)) return false;
+            hand_in_ = remote_rows_;
+            single_chunk_ = n <= step;
+            const bool ok = run_impl(tokens + c0, T, pos0 + c0, err);
+            hand_in_ = nullptr;
+            if (!ok) return false;
+        }
+        return true;
+    }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     constexpr bool lm_hip = true;
 #else
@@ -10217,9 +10265,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
 #ifdef STRATA_WITH_LOOP
-    if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
+    if (hand_in_ == nullptr && !remote_next && impl_ && !strata::kernels::loop_adapter().loaded() &&
 #else
-    if (hand_in_ == nullptr && impl_ &&
+    if (hand_in_ == nullptr && !remote_next && impl_ &&
 #endif
         strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
         const bool by_default = !lm_env_explicit();

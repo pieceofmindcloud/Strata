@@ -463,10 +463,13 @@ def expert_layout(model: Model, src: pathlib.Path):
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     # Enumerate routing blocks after the dense prefix.
     blocks = sorted({int(n.split(".")[1]) for n in exps})
-    block_base = blocks[0]
+    # a layer slice (gguf_reader numbers its layers as the whole model's): a slice of layers 27-47 packs layers
+    # 27-47 under their own numbers, so its ordinals are the layers themselves
+    sliced = getattr(model.files[0], "slice_range", None) is not None
+    block_base = 0 if sliced else blocks[0]
     # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ
     noun = "layer" if block_base == 0 else "block"
-    if blocks != list(range(block_base, block_base + len(blocks))):
+    if blocks != list(range(blocks[0], blocks[0] + len(blocks))):
         return "the blocks that route experts are not contiguous (%s); native_experts.txt cannot index them" % (
             ",".join(str(b) for b in blocks))
     routers = ["blk.%d.ffn_gate_inp.weight" % b for b in blocks]
@@ -520,7 +523,7 @@ def expert_layout(model: Model, src: pathlib.Path):
                 "[shard | gate,up,down] (n_expert %d, total %d; absolute offsets in %s, or in the named shard "
                 "beside it - per role where the column is gate,up,down)\n" % (n_expert, offset, src.name))
         print("%d layer(s) have their gate/up/down in different shards: native_experts.txt v4, per-role shard "
-              "column for %s" % (n_split, ", ".join(str(l) for l, *_ in layout if "," in lines[l])))
+              "column for %s" % (n_split, ", ".join(str(row[0]) for row, line in zip(layout, lines) if "," in line)))
     else:
         head = ("# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] "
                 "(n_expert %d, total %d; absolute offsets in %s, or in the named shard beside it)\n"
