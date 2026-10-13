@@ -17181,6 +17181,9 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+        // the batch slots as they are at READY (the INFO line above is printed before the batch is fitted): the
+        // bridge reads them to decide whether a turn can be saved in a slot (INFO batch_slots=N)
+        std::printf("INFO batch_slots=%d\n", o.batch);
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
