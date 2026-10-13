@@ -1940,6 +1940,21 @@ class StrataEngine:
         if self.gen == born and self.alive():
             self._silent(what)
 
+    def _await_bdone(self, slot: int, q=None) -> bool:
+        """Reads a slot's lines until its BDONE (its turn is over in the engine). True when it came."""
+        q = self.slot_q[slot] if q is None else q
+        end = time.monotonic() + 60.0
+        while time.monotonic() < end:
+            try:
+                line = q.get(timeout=5.0)
+            except queue.Empty:
+                continue
+            if line is None:
+                return False
+            if line.startswith("BDONE "):
+                return True
+        return False
+
     def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
@@ -2708,13 +2723,14 @@ class StrataEngine:
                 # by the next one.  The control lines (and the admission's slot) stay quarantined until it does.
                 self._quarantine_control(undrained, born, lines_q, slot if undrained == "BADM" else None, holding)
                 holding, handed = False, True
-            bdone_in = False
+            bdone_in, bd_finish = False, ""
             if phase == "slot" and slot is not None and out and out[-1] in self.batch_eos_ids and self.gen == born:
                 bd = self._bdone_after_eos(slot, q=sq[slot])    # (#1869) the slot's figures, not the admission's
                 if bd is not None:
                     self._apply_bdone(bd.split())
                     admission_pending = False
                     bdone_in = True
+                    bd_finish = bd.split()[3] if len(bd.split()) > 3 else ""
             ended_on_yield = bool(yielded_legs and self.last is yielded_legs[-1])
             if admission_pending and isinstance(self.last, dict) and (self.last is not admission_before or carry):
                 # A background drain owns the rest. The admission's one token and time are not this request's totals.
@@ -2755,6 +2771,25 @@ class StrataEngine:
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                    # the turn ended on its EOS and its BDONE is here: handed to its owner while the slot still holds it
+                    if turn_hook is not None and bd_finish in ("stop", "length"):
+                        try:
+                            turn_hook(slot, list(held[slot]))
+                        except Exception as error:
+                            print(f"strata serve: turn hook failed: {error}", file=sys.stderr, flush=True)
+                    with self.slot_cv:
+                        busy[slot] = False
+                        claims.discard(slot)
+                        self.slot_cv.notify_all()
+                elif (phase == "slot" and turn_hook is not None and gen0 is not None and bool(out)
+                      and (out[-1] in self.batch_eos_ids or len(out) >= int(max_new)) and self._await_bdone(slot, q=sq[slot])):
+                    # a turn that ended on its length (or whose EOS BDONE came late): the engine's BDONE is waited for
+                    held_now = list(prompt) + out[gen0:-1]
+                    held[slot] = held_now
+                    try:
+                        turn_hook(slot, list(held_now))
+                    except Exception as error:
+                        print(f"strata serve: turn hook failed: {error}", file=sys.stderr, flush=True)
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
