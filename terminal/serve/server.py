@@ -823,6 +823,8 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
 
 
 class StrataEngine:
+    probe_request = None      # the decision probe's label groups (token ids) for the next request, or None
+    last_probe = None         # that request's PROBE_RESULT: {"probabilities": [...], "mass": x}, once answered
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
 
@@ -1745,6 +1747,14 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
+    def _send_probe(self):
+        """A decision probe goes just before the GEN / BGEN it belongs to, until its PROBE_RESULT has answered: the
+        engine reads it on the request's first window (`probe_request`: one list of token ids per label)."""
+        groups = self.probe_request
+        if groups is None or self.last_probe is not None:
+            return
+        self._send("PROBE " + ";".join(",".join(str(int(t)) for t in group) for group in groups))
+
     def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
@@ -1834,6 +1844,11 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
+            elif line.startswith("PROBE_RESULT "):      # a decision probe's label distribution (PROBE before the GEN)
+                f = line.split()
+                if len(f) >= 3 and f[1].isdigit() and len(f) == int(f[1]) + 3:
+                    self.last_probe = {"probabilities": [float(x) for x in f[2:2 + int(f[1])]],
+                                       "mass": float(f[-1])}
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
@@ -2406,6 +2421,7 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    self._send_probe()
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -2550,6 +2566,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
+                    self._send_probe()
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
