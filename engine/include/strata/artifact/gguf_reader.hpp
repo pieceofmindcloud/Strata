@@ -995,22 +995,35 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
 
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
-    // block) exactly on the full-attention layers.
+    // block) exactly on the full-attention layers.  A POM layer slice carries only its local part of every per-layer
+    // metadata array, while GgufFile exposes block_count as the whole model's (and renumbers its tensors to their
+    // absolute layers).  Read that local array at the same absolute offset.  Also accept a whole-model array in a
+    // slice for compatibility with slices made before POM shortened per-layer metadata.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
         // One entry per trunk layer; a file with an in-file MTP tail may list the tail too (Qwen4-35B-A3B lists 41
         // for 40 trunk layers).  Only the trunk entries are checked - the tail is not a trunk layer.
         // Only where the compiled shape has an in-file MTP block (q4_lite); every other shape accepts exactly the one entry per layer it always did.
+        // A layer slice may list its own layers only: they are read at its offset in the model.
         const uint64_t listed = kMtpTail ? (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers : (uint64_t) g.n_layers;
-        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != listed) ||
-            v->items.size() != v->count)
+        const bool sliced = f.slice_begin() >= 0;
+        const int64_t local_layers = sliced ? f.slice_end() - f.slice_begin() + 1 : g.n_layers;
+        int64_t first_layer = 0;
+        const bool local_array = sliced && v->count == (uint64_t) local_layers;
+        const bool whole_array = v->count == (uint64_t) g.n_layers || v->count == listed;
+        if (v->type != MetaType::ARRAY || (!local_array && !whole_array) || v->items.size() != v->count) {
+            if (sliced)
+                return p + "attention.compress_ratios must list either the " + std::to_string(local_layers) +
+                       " layers in this layer slice or all " + std::to_string(g.n_layers) + " layers";
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    (kMtpTail ? " layers (or the " + std::to_string(listed) + " blocks with an in-file MTP tail)"
                              : std::string(" layers"));
+        }
+        if (local_array) first_layer = f.slice_begin();
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        for (size_t i = 0; i < v->items.size() && !given; ++i) given = v->items[i].u != 0;
         if (!given) {
             static bool said = false;   // the guard runs several times in one process: one line
             if (!said) {
@@ -1022,10 +1035,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             return {};
         }
         int64_t block = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const int64_t r = (int64_t) v->items[(size_t) l].u;
+        // the trunk entries only (an in-file MTP tail listed after them is not a trunk layer)
+        const size_t trunk_items = local_array ? v->items.size() : (size_t) g.n_layers;
+        for (size_t i = 0; i < trunk_items; ++i) {
+            const int64_t l = first_layer + (int64_t) i;
+            const int64_t r = (int64_t) v->items[i].u;
             if ((r != 0) != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
-                return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
+                return p + "attention.compress_ratios[" + std::to_string(i) + "] = " + std::to_string(r) +
                        ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
                        std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
                        (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
