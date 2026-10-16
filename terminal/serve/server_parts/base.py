@@ -255,6 +255,8 @@ ENGINE_SILENCE_S = 300.0
 # Disk sessions: the longest allowance an engine may announce (`SWAIT <phase> <s>`) for one step that blocks in a
 # single call (a file flush, the host->device transfer); the engine's own bound is the same (session_phase_limit_s).
 SESSION_WAIT_MAX_S = 3600
+# the engine's session answers: they go to the session queue, not to the generation lines (see _pump)
+SESSION_REPLIES = ("SAVING ", "SAVED ", "SERR ", "RESTORED ", "SESSION ", "SWAIT ")
 
 
 # ... except while a prompt is read: a PP line comes once per chunk (up to 32768 tokens with --prefill auto, issue
