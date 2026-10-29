@@ -864,6 +864,8 @@ class StrataEngine:
     CONTROL_WAIT_S = 300.0               # how long vram() / session_file() wait for the control lines of a batch engine
     DRAIN_TIMEOUT_S = 300.0              # how long an interrupted request waits, with no line from its engine, for DONE / BADM
     QUARANTINE_S = 600.0                 # ... and how long a slot or the control lines stay held after that with no line
+    save_q = None                        # the session replies' queue, set at READY (none yet: they arrive on `lines`)
+    save_pending = None                  # the SAVE answered SAVING, its SAVED not read yet
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
@@ -3386,7 +3388,7 @@ class StrataEngine:
             try:
                 if left is not None and left <= 0:
                     raise queue.Empty
-                line = self.save_q.get(timeout=left)
+                line = (self.save_q if self.save_q is not None else self.lines).get(timeout=left)
             except queue.Empty:
                 raise self._silent(f"the engine said nothing for {limit:.0f} s during a session {action}"
                                    + (f" (in a blocking step allowed {allow:.0f} s)" if allow > silence else "")) from None
