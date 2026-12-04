@@ -1013,7 +1013,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         if (v->type != MetaType::ARRAY || (!local_array && !whole_array) || v->items.size() != v->count) {
             if (sliced)
                 return p + "attention.compress_ratios must list either the " + std::to_string(local_layers) +
-                       " layers in this layer slice or all " + std::to_string(g.n_layers) + " layers";
+                       " layers in this POM slice or all " + std::to_string(g.n_layers) + " layers";
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    (kMtpTail ? " layers (or the " + std::to_string(listed) + " blocks with an in-file MTP tail)"
                              : std::string(" layers"));

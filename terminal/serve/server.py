@@ -1189,7 +1189,7 @@ class StrataEngine:
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         for line in proc.stdout:
-            if line.startswith(SESSION_REPLIES):        # a session's answers: read by its own waiter, never a request
+            if save_q is not None and line.startswith(SESSION_REPLIES):   # a session's answers: read by its own waiter
                 save_q.put(line)
                 continue
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
@@ -1247,7 +1247,8 @@ class StrataEngine:
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
-        save_q.put(None)
+        if save_q is not None:
+            save_q.put(None)
         for q in slot_q:
             q.put(None)
 
@@ -2871,7 +2872,6 @@ class StrataEngine:
                         held[slot] = []
                         stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                         self._release_slot_when_done(slot, stream, born)    # freed at its BDONE
-                        claims.discard(slot)                # (the BDONE wait owns it now)
                     else:
                         with self.slot_cv:
                             busy[slot] = False
@@ -6107,14 +6107,6 @@ class Service:
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
     def render_prompt(self, messages, tools, kwargs) -> str:
-        """The template rendered, and with thinking off the history's assistant turns keep the empty thinking block
-        (keep_empty_think_in_history): the turn that wrote them was generated after it, so the saved K/V holds it."""
-        text = self._render_prompt(messages, tools, kwargs)
-        if kwargs.get("enable_thinking") is False:
-            return keep_empty_think_in_history(text)
-        return text
-
-    def _render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
@@ -6140,7 +6132,10 @@ class Service:
         effort = kwargs.get("reasoning_effort")
         off = not thinking_enabled(kwargs)
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
-            return self.template.render(messages, tools=tools, **kwargs)
+            text = self.template.render(messages, tools=tools, **kwargs)
+            # with thinking off the history's assistant turns keep the empty thinking block: the turn that wrote them
+            # was generated after it, so the saved K/V holds it (keep_empty_think_in_history)
+            return keep_empty_think_in_history(text) if kwargs.get("enable_thinking") is False else text
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
         full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)

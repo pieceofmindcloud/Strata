@@ -366,11 +366,11 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     if (u_type != gu_type) {
         // A mixed layer (gate and up of different types): the two share one quantized activation, so both types must
         // take the same vec_dot activation format; the trellis and NVFP4 types (scale tails, own kernels) are not mixed.
-        const ggml_type_traits_cpu* tgm = tq_supported(gu_type) ? nullptr : traits(gu_type);
-        const ggml_type_traits_cpu* tum = tq_supported(u_type) ? nullptr : traits(u_type);
-        if (tgm == nullptr || tum == nullptr || tgm->vec_dot == nullptr || tum->vec_dot == nullptr ||
-            gu_type == kNvfp4Type || u_type == kNvfp4Type || tgm->vec_dot_type != tum->vec_dot_type ||
-            n_embd % ggml_blck_size((ggml_type) u_type)) {
+        const Tr tgm = tq_supported(gu_type) ? Tr{} : traits(gu_type);
+        const Tr tum = tq_supported(u_type) ? Tr{} : traits(u_type);
+        if (!tgm.has_dot() || !tum.has_dot() ||
+            gu_type == kNvfp4Type || u_type == kNvfp4Type || tgm.vec_dot_type != tum.vec_dot_type ||
+            n_embd % blck_size_of(u_type)) {
             err = "native experts: gate type " + std::to_string(gu_type) + " and up type " + std::to_string(u_type) +
                   " cannot share one layer (no dot product, or different activation formats)";
             return false;
@@ -575,16 +575,16 @@ int native_gu_mt_min(int gu_type) {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-    if (native_mixed(f)) {   // a mixed layer: ggml-cpu's dot per projection, each with its own type and row bytes
-        const ggml_vec_dot_t dg = traits(f.gu_type)->vec_dot, du = traits(f.u_type)->vec_dot;
+    if (native_mixed(f)) {   // a mixed layer: the pool's dot per projection, each with its own type and row bytes
+        const Tr dg = traits(f.gu_type), du = traits(f.u_type);
         const int n = (int) f.n_embd;
         for (int r = r0; r < r1; ++r) {
             const uint8_t* gr = blob + (size_t) r * f.gu_row;
             const uint8_t* ur = blob + f.up_off + (size_t) r * f.u_row;
             for (int t = 0; t < nt; ++t) {
                 float g = 0.f, u = 0.f;
-                dg(n, &g, 0, gr, 0, act[t], 0, 1);
-                du(n, &u, 0, ur, 0, act[t], 0, 1);
+                dg.dot(n, &g, gr, act[t]);
+                du.dot(n, &u, ur, act[t]);
                 ff[t][r] = (g / (1.f + std::exp(-g))) * u;
             }
         }

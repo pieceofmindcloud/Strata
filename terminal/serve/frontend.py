@@ -2655,9 +2655,17 @@ class OutputParser:
             self._held = self._prefixed(len(delta))
         if not (self.recover and self.schemas):
             return self._feed()
-        self.buf = canonical_near_form(self.buf, self.schemas)
+        # only the text a delta added can open a near-form wrapper: the whole buffer is read again only while one is open
+        near = getattr(self, "_near_open", False) or NEAR_WRAPPER in self.buf[-(len(delta) + len(NEAR_WRAPPER)):]
+        if near:
+            self.buf = canonical_near_form(self.buf, self.schemas)
+            at = near_call_hold(self.buf)
+            self._near_open = at >= 0 and self.buf.startswith(NEAR_WRAPPER, at)
+        else:
+            at = near_call_hold(self.buf[-len(NEAR_WRAPPER):])   # a wrapper still arriving at the end
+            if at >= 0:
+                at += max(0, len(self.buf) - len(NEAR_WRAPPER))
         # A near-form call still arriving is held back, not streamed as text: it becomes a call once it is whole.
-        at = near_call_hold(self.buf)
         if at >= 0:
             held, self.buf = self.buf[at:], self.buf[:at]
             out = self._feed()
