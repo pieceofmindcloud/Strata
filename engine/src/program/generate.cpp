@@ -5505,14 +5505,16 @@ int main(int argc, char** argv) {
 #if !defined(_WIN32)
     strata::stage::PrevStage stage_prev;   // a later stage's link to the earlier stage's process
 #endif
-    const int64_t kStageLayers = 48;   // the qwen4exp geometry (Qwen4ExpGuard)
+    // the trunk of the geometry this engine was built for: 48 for Flash-Next, 40 for the q4_lite build
+    const int64_t kStageLayers = strata::core::kCompiledGeometry.n_layers;
+    const std::string past_last = "--stage-layers goes past the model's last layer (" + std::to_string(kStageLayers - 1) + ")";
     if (o.stage_layers_lo >= 0 && o.native_preset.empty()) {
         std::fprintf(stderr, "strata generate: --stage-layers needs --native naming the whole model\n");
         return 2;
     }
     if (stage_mode || o.stage_serve || !o.stage_prev.empty()) {
         const char* why = !stage_mode ? "--stage-serve and --stage-prev need --native with a layer slice, or --stage-layers"
-                        : o.stage_hi > kStageLayers ? "--stage-layers goes past the model's last layer (47)"
+                        : o.stage_hi > kStageLayers ? past_last.c_str()
                         : !split_auto && [&] {
                               for (const int64_t k : split_at)
                                   if (k <= o.stage_lo || k >= std::min<int64_t>(o.stage_hi, kStageLayers)) return true;
