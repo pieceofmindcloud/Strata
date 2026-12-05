@@ -5448,7 +5448,8 @@ int main(int argc, char** argv) {
         o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
         if (o.no_ple) o.native_ple_postops = o.native_ple_key = false;   // a stage past layer 1
         // the head is on the last stage only: an earlier stage hands its rows on instead
-        if (o.native_head_gguf.empty() && (o.stage_hi < 0 || o.stage_hi == 48)) o.native_head_gguf = o.native_preset;
+        if (o.native_head_gguf.empty() && (o.stage_hi < 0 || o.stage_hi == strata::core::kCompiledGeometry.n_layers))
+            o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
