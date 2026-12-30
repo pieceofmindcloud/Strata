@@ -684,7 +684,7 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c, bool with_parts = t
     o.vec(c.ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
-    o.vec(c.gdn); o.vec(c.ple); o.vec(c.tails); o.vec(c.dead); o.vec(c.block_pos);
+    o.vec(ckpt_gdn(c)); o.vec(ckpt_ple(c)); o.vec(ckpt_tails(c)); o.vec(ckpt_dead(c)); o.vec(ckpt_block_pos(c));
     o.u64(c.used);
     if (!with_parts) return;
     o.u64(c.stage_parts.size());
@@ -775,6 +775,7 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c, bool with_parts = true) {
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
+    c.shared_payload.reset();
     if (!(in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
           in.vec(c.block_pos, m[4]) && in.u64(c.used)))
         return false;

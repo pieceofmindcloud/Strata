@@ -24,7 +24,7 @@ async function load({ folders = {}, failSet = false, lateMs = 0 } = {}) {
   globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
   globalThis.navigator ??= { language: 'en' };
   globalThis.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
-  const host = { folders: { ...folders }, posts: [], gets: [] };
+  const host = { folders: { ...folders }, posts: [], gets: [], streams: [] };
   globalThis.__host7101 = host;
   const mockClient = {
     name: 'mock-client',
@@ -51,7 +51,7 @@ async function load({ folders = {}, failSet = false, lateMs = 0 } = {}) {
             put: reject, patch: reject, del: reject, delete: reject,
           };
           export function onEvent() { return () => {}; }
-          export async function streamPost() {}`,
+          export async function streamPost(path, body) { h().streams.push({ path, body }); }`,
       }));
     },
   };
@@ -121,4 +121,101 @@ test('Ask again waits for the folder of the copy before it sends the question', 
   assert.equal(host.folders.dst, 'C:/projects/app', 'by the time Ask again sends, the host knows the folder');
   await copy;
   await chatFolder.folderCopied('nothing-pending');
+});
+
+test('#8798 Ask again runs /compact on the original chat with its history', async () => {
+  const { store, host } = await load();
+  const chat = chatWithTurn(store, host, 'C:/projects/app');
+  chat.tokensIn = 45_000;
+  chat.messages.push({ id: 'm-compact', role: 'user', content: '/Compact' },
+    { id: 'm-compact-reply', role: 'assistant', content: 'Failed to summarize old messages.' });
+  await store.retryLast('m-compact-reply');
+
+  assert.equal(store.getState().activeSession, chat.id);
+  assert.equal(store.getState().sessions.length, 1);
+  assert.equal(store.getState().sessions[0].tokensIn, 45_000);
+  assert.equal(host.streams.length, 1);
+  const [{ path, body }] = host.streams;
+  assert.equal(path, '/api/chat/stream');
+  assert.equal(body.sessionId, chat.id);
+  assert.equal(body.message, '/compact');
+  assert.ok(body.history.some(message => message.content === 'Fix the bug in main.c'));
+  assert.deepEqual(host.posts, []);
+});
+
+test('Ask again for a normal reply still sends the question in a branch', async () => {
+  const { store, host } = await load();
+  const chat = chatWithTurn(store, host, 'C:/projects/app');
+  await store.retryLast('m-bot');
+
+  const state = store.getState();
+  assert.equal(state.sessions.length, 2);
+  assert.notEqual(state.activeSession, chat.id);
+  assert.equal(host.streams[0].body.sessionId, state.activeSession);
+  assert.equal(host.streams[0].body.message, 'Fix the bug in main.c');
+  assert.equal(host.folders[state.activeSession], 'C:/projects/app');
+});
+
+test('Retry of a background reply or live follow-up reviews actions from the same question or request', async () => {
+  for (const kind of ['background', 'follow-up', 'background after follow-up', 'unrelated']) {
+    const { store, host } = await load();
+    const drafts = new Map();
+    globalThis.sessionStorage.setItem = (key, value) => drafts.set(key, value);
+    const chat = chatWithTurn(store, host, 'C:/projects/app');
+    Object.assign(chat.messages[1], {requestId:'original', tools:[{id:'write', scope:'write', state:'done'}]});
+    if (kind !== 'background') chat.messages.push({id:'next', role:'user', content:'Check the result'});
+    if (kind === 'background after follow-up') chat.messages.push({id:'checking', role:'assistant',
+      content:'Checking now.', requestId:'original'});
+    chat.messages.push({id:'last', role:'assistant', content:'All done.',
+      requestId:kind === 'follow-up' ? 'original' : 'different'});
+    const before = structuredClone(chat.messages);
+    await store.retryLast('last');
+    const {activeSession, sessions, toasts} = store.getState();
+    assert.notEqual(activeSession, chat.id);
+    assert.deepEqual(sessions.find(s => s.id === chat.id).messages, before);
+    if (kind === 'unrelated') {
+      assert.equal(host.streams.length, 1);
+      assert.equal(host.streams[0].body.message, 'Check the result');
+    } else {
+      assert.equal(host.streams.length, 0, kind);
+      assert.equal(drafts.get('strata.chat-draft.' + activeSession),
+        kind === 'background' ? 'Fix the bug in main.c' : 'Check the result');
+      assert.ok(toasts.some(t => t.title === 'Review before sending'));
+    }
+  }
+});
+
+test('switching chats during folder copy leaves Retry and its settings on the branch', async () => {
+  const { store, host } = await load({ lateMs: 40 });
+  const source = chatWithTurn(store, host, 'C:/projects/app');
+  const pending = store.retryLast('m-bot');
+  const branch = store.getState().activeSession;
+  assert.notEqual(source.id, branch);
+  const other = store.newSession();
+  await pending;
+  assert.equal(store.getState().activeSession, other.id);
+  assert.equal(host.streams.length, 1);
+  assert.equal(host.streams[0].body.sessionId, branch);
+  assert.equal(host.folders[branch], 'C:/projects/app');
+  assert.equal(store.getState().sessions.find(s => s.id === other.id).messages.length, 0);
+});
+
+test('Retry never sends in a default folder after the branch folder copy fails', async () => {
+  const { store, host } = await load({ failSet: true });
+  chatWithTurn(store, host, 'C:/projects/app');
+  await store.retryLast('m-bot');
+  assert.equal(host.streams.length, 0);
+});
+
+test('PDF membership is explicit per turn and retained on retry', async () => {
+  const { store, host } = await load();
+  const chat = store.newSession();
+  const attachments = [{ id: 'pdf1', name: 'project brief.pdf', kind: 'pdf' }];
+  await store.sendMessage('Read the brief', { target: chat.id, attachments });
+  assert.deepEqual(host.streams[0].body.stagedPdfs, ['project brief.pdf']);
+  await store.sendMessage('Unrelated question', { target: chat.id });
+  assert.equal(host.streams[1].body.stagedPdfs, undefined);
+  const firstAnswer = store.getState().sessions.find(s => s.id === chat.id).messages[1];
+  await store.retryLast(firstAnswer.id);
+  assert.deepEqual(host.streams[2].body.stagedPdfs, ['project brief.pdf']);
 });

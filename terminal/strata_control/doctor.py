@@ -172,7 +172,7 @@ def _drafter_is_dflash2(cfg: dict) -> bool:
     """Does this run config's drafting choice mean DFlash2 on this computer (Auto included)? Never raises."""
     try:
         from strata_control import drafting
-        backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
+        backend, archs = drafting.hardware_of_config(cfg)   # #5109: the config's card family on a mixed NVIDIA + AMD computer
         return cfg.get("mtp") is not False and drafting.choice_of(cfg.get("drafting"), model_name=cfg.get("model_name"), backend=backend, archs=archs,
                                                                   pack=drafting.custom_pack(cfg)) == "dflash2"
     except Exception:                                    # noqa: BLE001 - unknown means the MTP, which stays required
@@ -348,7 +348,16 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
         components[-1]["build_metadata"] = "unavailable"
 
     tokenizer = _location(cfg["tokenizer"], cfg, config_path, active_engine_dir=active_engine_dir)
-    for child in ("vocab.json", "merges.txt", "token_type.json"):
+    # NemoChonk-Nano-95B-A7B: setup downloads the model's own tokenizer files (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve);
+    # vocab.json / merges.txt / token_type.json are written by serve at its start (nemochonk_tokenizer.convert), so a machine that has never run serve does not
+    # have them and "the tokenizer is missing" would stop every first load (0.2.35 release test, clean Mac).  Check the files setup fetched instead.
+    if str(cfg.get("arch") or "") == "nemochonk":
+        children = ("tekken.json", "tokenizer.json", "chat_template.jinja")
+        if tokenizer.name == "tokenizer-serve":                  # serve's own folder: the downloaded files are in its sibling `tokenizer/`
+            tokenizer = tokenizer.parent / "tokenizer"
+    else:
+        children = ("vocab.json", "merges.txt", "token_type.json")
+    for child in children:
         components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
 
     args = cfg["args"]
@@ -402,6 +411,12 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     access = _device_access_issue(cfg.get("backend"))
     if access:
         report["issues"].append(access)
+    rebar = _intel_rebar_issue(cfg.get("backend"))
+    if rebar:
+        report["issues"].append(rebar)
+    intel_rt = _intel_runtime_issue(cfg.get("backend"))
+    if intel_rt:
+        report["issues"].append(intel_rt)
     cpu_pack = _cpu_pack_issue(cfg, config_path)
     if cpu_pack:
         report["issues"].append(cpu_pack)
@@ -427,6 +442,101 @@ def _device_access_issue(backend: str | None, dev_root: str = "/dev") -> dict | 
     return {"code": "GPU_DEVICE_ACCESS", "severity": "warning",
             "message": f"this user cannot open {', '.join(str(n) for n in nodes)}; the {backend} engine will not see the card. "
                        "Add the user to the `render` group (and `video` for some distributions), then log in again"}
+
+
+def _intel_rebar_issue(backend: str | None, pci_root: str = "/sys/bus/pci/devices") -> dict | None:
+    """Check that discrete Linux Intel Arc cards expose a full Resizable BAR PCIe aperture (>= 512 MiB).
+    Without Above 4G Decoding + Resizable BAR enabled in BIOS, BAR2 stays at 256 MiB and large VRAM allocations or DMA streams degrade severely."""
+    if backend != "sycl" or not sys.platform.startswith("linux"):
+        return None
+    try:
+        devs = sorted(Path(pci_root).iterdir())
+    except OSError:
+        return None
+    for dev in devs:
+        try:
+            if (dev / "vendor").read_text(encoding="utf-8").strip().lower() != "0x8086":
+                continue
+            cls = (dev / "class").read_text(encoding="utf-8").strip().lower()
+            if not cls.startswith("0x03"):
+                continue
+            if not ((dev / "tile0").is_dir() or (dev / "hwmon").is_dir()):
+                continue
+            res_lines = (dev / "resource").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        max_bar = 0
+        for line in res_lines[:6]:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                start, end, flags = int(parts[0], 16), int(parts[1], 16), int(parts[2], 16)
+            except ValueError:
+                continue
+            if end > start and (flags & 0x2000):             # IORESOURCE_PREFETCH (0x2000) memory BAR
+                max_bar = max(max_bar, end - start + 1)
+        if 0 < max_bar < (512 << 20):
+            return {"code": "INTEL_ARC_REBAR_DISABLED", "severity": "warning",
+                    "message": f"Intel Arc PCIe device {dev.name} has only a {max_bar >> 20} MiB prefetchable BAR aperture "
+                               "(Resizable BAR appears off in BIOS). Enable Above 4G Decoding and Resizable BAR in BIOS for full VRAM access and MoE throughput"}
+    return None
+
+
+INTEL_MIN_VERSIONS = {"libze1": (1, 34), "intel-opencl-icd": (26, 44)}
+
+
+def _parse_pkg_major_minor(version: str) -> tuple[int, int] | None:
+    """Parse leading major.minor from a Linux package version like '1:1.20.6-1' or '26.35.37120-0ubuntu1'."""
+    s = str(version or "").strip()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    s = s.split("-", 1)[0].split("+", 1)[0]
+    parts = s.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _intel_runtime_issue(backend: str | None, *, versions: dict[str, str] | None = None) -> dict | None:
+    """Q4-13: Linux SYCL packages built with oneAPI 2026.2.1+ need libze1 >= 1.34 (avoids Level Zero v2 error 44)
+    and intel-opencl-icd (compute-runtime) >= 26.44 (avoids extra driver VRAM reserve on Battlemage)."""
+    if backend != "sycl" or (versions is None and not sys.platform.startswith("linux")):
+        return None
+    if versions is None:
+        if not shutil.which("dpkg-query"):
+            return None
+        versions = {}
+        try:
+            proc = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Package}\t${Version}\n", "libze1", "intel-opencl-icd"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            for line in (proc.stdout or "").splitlines():
+                pkg, sep, ver = line.partition("\t")
+                if sep and pkg.strip() and ver.strip():
+                    versions[pkg.strip()] = ver.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    old = []
+    for pkg, min_ver in INTEL_MIN_VERSIONS.items():
+        raw = versions.get(pkg)
+        if not raw:
+            continue
+        parsed = _parse_pkg_major_minor(raw)
+        if parsed is not None and parsed < min_ver:
+            old.append(f"{pkg} {raw} (recommend >= {min_ver[0]}.{min_ver[1]})")
+    if not old:
+        return None
+    return {
+        "code": "INTEL_RUNTIME_OUTDATED",
+        "severity": "warning",
+        "message": "Intel GPU runtime package(s) are older than recommended for SYCL: " + ", ".join(old)
+                   + ". Update libze1 (>= 1.34 avoids Level Zero error 44) and intel-opencl-icd (>= 26.44 for full Battlemage VRAM headroom).",
+    }
 
 
 AVX512_FULL = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi"}   # what the Q2_0 pack's CPU kernel uses

@@ -11,6 +11,7 @@ a value that cannot be run at all (a port that is not a number, an unknown acces
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import sys
 from pathlib import Path
@@ -31,8 +32,9 @@ ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "addre
 TUNE_MODES = ("quick", "thorough", "skip")
 VISION_MODES = ("off", "on", "gpu", "cpu")
 MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B-A3B only (the engine decides at start; the default there); the other models take it as nothing said
-#: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it)
-PLE_MODES = ("q4", "q8")
+#: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS + PLE_CHOICES; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it) for
+#: Compact / Balanced / Ultra; default (the build's own) or bf16 (full precision, 41 GB) for the kquants builds and GSQ-RCO-IQ3_S (qwen4_family.gguf_ple_options)
+PLE_MODES = ("q4", "q8", "default", "bf16")
 #: Qwen4-35B-A3B thinking effort (strata_control/qwen4_family.py EFFORTS; the test keeps them the same): `--effort off|low|high|xhigh`; `--thinking on|off` is the alias (on = high)
 EFFORT_MODES = ("off", "low", "high", "xhigh")
 #: Qwen4-35B-A3B Loop adapter (qwen4_family.LOOP_*): `--loop on|off`, off unless asked
@@ -48,7 +50,7 @@ TURBO_SSD_NOTE = "--turbo-ssd: faster, may change answers. It only acts in tier 
 DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
 DRAFT_VOCAB_MODES = ("cjk", "en", "cyrillic", "fr", "latin", "arabic")
-KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8")
+KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0", "auto", "q5_0", "q4_1", "nvfp4")      # bf16/q8_0: NemoChonk; auto/q5_0/q4_1/nvfp4: Muse-Glimmer 1.5
 INKLING_KV_MODES_CUDA = ("fp16", "fp8", "k8v8", "k8v4")
 INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support fp16 and fp8 only (k8v4/k8v8 OOM on HIP)
 
@@ -146,14 +148,31 @@ def unnamed_hy4_gguf_name(s) -> str | None:
 def is_hy4_gguf(s) -> bool:
     if s.family != "hy4-flash":
         return False
+    from strata_control import hy4_gguf
+    gguf_model = bool(s.model and (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model)
+                                   or hy4_gguf.is_legacy_build(s.model) or hy4_gguf.is_gsq_rco_build(s.model)))
     if s.model_path:
         path = Path(s.model_path).expanduser()
         if path.is_dir():
-            if s.model and s.model != "Q4_K_M":
+            if s.model and not gguf_model:
                 return False
             return any(f for f in path.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
         return path.suffix.lower() == ".gguf"
-    return s.model == "Q4_K_M"
+    return gguf_model
+
+
+def is_hy4_gguf_local(s) -> bool:
+    """True only when a Hy4-Flash GGUF launch targets explicit local files or a local engine (--model-path / --engine-path / --pack-path).
+    Fresh downloads (`strata launch --family hy4-flash --model IQ2_CH` or choosing Hy4.1-Flash in the TUI) use the shipped `strata-hy4` shape engine + setup.py."""
+    return is_hy4_gguf(s) and bool(s.model_path or s.engine_path or s.pack_path)
+
+
+def tuning_applies(family: str | None, model: str | None) -> bool:
+    """Whether launch can run the tuner for this model choice (matches Runner.is_native_strata_family)."""
+    if family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family
+        return qwen4_family.is_gguf_build(model)
+    return family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "glimmer", "muse-glimmer", "deepseek41", "deepseek-v4.1-flash")
 
 
 @dataclass
@@ -168,8 +187,12 @@ class LaunchSettings:
     custom_label: str | None = None            # the display name the person gave that build (--custom-label); setup writes it into the run config
     engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
     pack_path: str | None = None
+    engram_path: str | None = None            # hy4-flash separate Engram GGUF (e.g. GSQ-RCO ngram.gguf)
+    engram_quant: str | None = None           # hy4-flash GSQ-RCO Engram choice: "bf16" (126.7 GB) or "iq4_nl" (35.6 GB / 33.2 GiB)
     expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
     resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
+    kv_resident: int | None = None             # --kv-resident N: resident KV cells in VRAM (0=off, >0=cells; Qwen4, NemoChonk, Hy4.1)
+    kv_grow: bool | None = None                # --kv-grow / --no-kv-grow: elastic VMM KV cache growth (Qwen4, NemoChonk)
     dfly_model: str | None = None             # external hy4-flash draft GGUF
     draft_tokens: int | None = None            # hy4-flash speculative tokens per verify window (1..7)
     data_dir: str | None = None                # where model files are stored (None: the Strata default)
@@ -178,6 +201,7 @@ class LaunchSettings:
     context: int | None = None
     kv: str | None = None                      # None = int8 above 8K, as setup
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
+    vision_tokens: int | None = None           # explicit budget for a separate picture reader
     parallel: int | None = None                # None = fit to the card
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
@@ -200,6 +224,7 @@ class LaunchSettings:
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
+    set_keys: tuple[str, ...] = ()    # the keys --set and the Advanced screen supplied: the launch checks them against the engine's own flag list, so a name it does not have is warned and dropped instead of becoming an engine flag
     # filled in by the run, kept in the preset
     tuned_preset: str | None = None            # id of the tuning preset the tuner saved
     tuned_at: str | None = None
@@ -214,6 +239,8 @@ class LaunchSettings:
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        if self.vision_tokens is None:
+            d.pop("vision_tokens")
         if not with_key:
             d["api_key"] = "set" if self.api_key else None
         return d
@@ -226,6 +253,10 @@ class LaunchSettings:
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
             clean.pop("extra", None)
+        if isinstance(clean.get("set_keys"), (list, tuple)):               # a preset saved through JSON carries a list; the field is a tuple
+            clean["set_keys"] = tuple(str(k) for k in clean["set_keys"])
+        else:
+            clean.pop("set_keys", None)
         if clean.get("family") == "hy4next":
             clean["family"] = "hy4-flash"
             overrides = clean.get("extra", {})
@@ -291,6 +322,58 @@ def next_free_port(port: int, host: str = "127.0.0.1", tries: int = 50) -> int |
     return None
 
 
+def cpu_missing_avx2(*, platform_name: str | None = None, machine: str | None = None,
+                     cpuinfo: str | None = None) -> tuple[bool, list[str]]:
+    """#10591: pre-download x86-64 CPU ISA check (AVX2 + FMA + F16C required by prebuilt engines).
+    Returns (missing, missing_flags). Never false-positives on ARM64/macOS or when CPU flags cannot be read."""
+    import platform as _plat
+    import sys as _sys
+    plat = (platform_name or _sys.platform).lower()
+    mach = (machine or _plat.machine() or "").lower()
+    if mach not in ("x86_64", "amd64", "x64"):
+        return False, []
+    if plat.startswith("linux"):
+        text = cpuinfo
+        if text is None:
+            try:
+                text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return False, []
+        for line in text.splitlines():
+            if line.lower().startswith("flags") and ":" in line:
+                flags = set(line.split(":", 1)[1].lower().split())
+                missing = [f for f in ("avx2", "fma", "f16c") if f not in flags]
+                return bool(missing), missing
+        return False, []
+    if plat in ("win32", "cygwin") or (platform_name is None and os.name == "nt"):
+        try:
+            import ctypes
+            # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40 (Win10+ / Server 2016+); skip check if OS doesn't support the query.
+            is_avail = ctypes.windll.kernel32.IsProcessorFeaturePresent
+            is_avail.argtypes = [ctypes.c_uint32]
+            is_avail.restype = ctypes.c_int
+            # Verify AVX is queryable (PF_AVX_INSTRUCTIONS_AVAILABLE = 39) before trusting 40; if neither is reported on very old Windows, don't false-positive.
+            if not is_avail(40) and is_avail(39):
+                return True, ["avx2"]
+        except Exception:                                    # noqa: BLE001
+            return False, []
+    return False, []
+
+
+def check_cpu_isa(*, platform_name: str | None = None, machine: str | None = None,
+                  cpuinfo: str | None = None) -> list[Notice]:
+    """#10591: warn before downloading tens of GB on a pre-AVX2 x86-64 CPU (e.g. Xeon E5 v2)."""
+    bad, missing = cpu_missing_avx2(platform_name=platform_name, machine=machine, cpuinfo=cpuinfo)
+    if not bad:
+        return []
+    flags = ", ".join(f.upper() for f in missing)
+    return [Notice(
+        "warn",
+        f"This CPU does not report {flags}, which prebuilt Strata engines require (Intel Haswell 2013+ / AMD Zen 2017+).",
+        'Prebuilt engines will fail to start after downloading; see "Older CPUs" in docs/INSTALL.md (STRATA_ISA_FLOOR).',
+    )]
+
+
 def check_port(port: Any) -> Notice | None:
     try:
         p = int(port)
@@ -340,9 +423,9 @@ QWEN_WINDOW_OTHER = 8
 
 def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
-    if family == "inkling-2-mini":
+    if family in ("inkling-2-mini", "glimmer"):
         return INKLING_MAX_PARALLEL
-    if family in ("hy4-flash", "ling-3.2-air"):
+    if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -382,6 +465,65 @@ def inkling_slots_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: f
     return out
 
 
+def qwen4_planned_slots(build: str, backend: str, n: int) -> int | None:
+    """The requests a Qwen4 start of `build` runs together for --parallel n, from the server's own rule (serve/server_parts/engines.py parallel_plan), when the installed engine package has
+    the wide windows (BUILD.json verify_max_t above 8) or a KQP switch of the person's is set: there the fixed 8 of the 8-row engine is wrong (0.2.34: a W=128 package with KQP ran 16 while
+    this said "keeps 8").  None: the 8-row package, or nothing can be read - the caller keeps its own number."""
+    try:
+        from serve import kqp_default
+        from serve.server_parts import engines
+        from strata_control import qwen4_family
+        ref = "component:strata-q4-lite" if build in getattr(qwen4_family, "GGUF_BUILDS", ()) else "component:strata-q4-lite/strata-q4-lite"
+        cfg = {"exe": ref, "arch": "qwen4exp_q4_lite", "backend": backend, "model_name": "qwen4-35b-a3b-" + str(build).lower(), "parallel": int(n), "args": []}
+        have = kqp_default.effective_env(cfg)
+        wide = kqp_default.verify_max_t(ref, cfg)
+        mine = str(have.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0")       # the one switch the server's rule reads (64 requests)
+        if (wide is None or wide <= 8) and not mine:
+            return None
+        _batch, slots, _line = engines.parallel_plan(cfg, [], int(n))
+        return int(slots)
+    except Exception:                                         # noqa: BLE001 - a plan that cannot work this out keeps the old number
+        return None
+
+
+def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, vendor: str | None = None) -> list[Notice]:
+    """`--parallel N` for Qwen4-35B-A3B: a .strata build on NVIDIA or AMD runs up to qwen4_family.PARALLEL_MAX requests at once once the engine takes the flag (READY-TO-FILL: STRATA_BUILD_FLAG_READY["parallel"]);
+    the GGUF build, a Mac and an engine without slots answer one at a time; Loop (2 steps) runs one request at a time.  Warn, never block."""
+    from strata_control import qwen4_family, qwen4_fit
+    out: list[Notice] = []
+    n = int(s.parallel or 1)
+    if n <= 1:
+        return out
+    build = str(s.model) if str(s.model) in qwen4_family.ALL_BUILDS else qwen4_family.DEFAULT_BUILD
+    backend = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+    if not qwen4_family.parallel_offered(build, backend):
+        out.append(Notice("warn", f"Qwen4-35B-A3B answers one request at a time here, so --parallel {n} is not used.",
+                          "Other requests wait their turn."))
+        return out
+    if str(s.loop or "").lower() == "on":
+        out.append(Notice("warn", qwen4_family.LOOP_ONE_REQUEST_NOTE, f"--parallel {n} is not used while Loop is on."))
+        return out
+    if backend == "metal":                                    # a Mac with STRATA_KQP_METAL's wide engine: as many requests as its memory holds with this model at this context (the server's cap, serve/server_parts/engines.py)
+        held = qwen4_family.metal_parallel_cap(build, ram_gb, int(s.context or qwen4_fit.DEFAULT_CONTEXT))
+        if n > held:
+            out.append(Notice("warn", f"{n} requests at once is more than this Mac's memory holds with {build} at this context: it keeps {held}.",
+                              "The others wait their turn; a shorter context or a smaller model holds more."))
+        return out
+    top = qwen4_family.MAIN_PARALLEL_MAX if qwen4_family.main_parallel_offered(build, backend) else qwen4_family.PARALLEL_MAX      # the main route's batch window holds eight rows
+    planned = qwen4_planned_slots(build, backend, n)
+    if planned is not None:
+        top = planned                                         # a wide-window package or a KQP switch: the server's own number (engines.parallel_plan), the slot sessions the engine makes
+    if n > top:
+        out.append(Notice("warn", f"{n} requests at once is more than this engine runs for Qwen4-35B-A3B: it keeps {top}.", "The others wait their turn."))
+        return out
+    if vram_gb and ram_gb:
+        fits = qwen4_fit.max_parallel(build, float(vram_gb), float(ram_gb), int(s.context or qwen4_fit.DEFAULT_CONTEXT), choices=qwen4_family.PARALLEL_CHOICES, backend=backend)
+        if n > fits:
+            out.append(Notice("warn", f"{n} requests at once is more than a {vram_gb:.0f} GB card holds without reading more of the model from RAM or the drive (it fits {fits}).",
+                              "It still starts; the engine runs fewer slots if they do not fit and says so, and answers get slower."))
+    return out
+
+
 def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None) -> list[Notice]:
     out: list[Notice] = []
     if s.parallel is None:
@@ -403,6 +545,17 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
             out.append(Notice("warn", f"Ling-3.2-Air answers one request at a time, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
+    if s.family == "nemochonk":
+        if int(s.parallel) > 1:
+            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
+                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        return out
+    if s.family == "glimmer":
+        if int(s.parallel) > INKLING_MAX_PARALLEL:
+            out.append(Notice("warn", f"Meta Muse-Glimmer 1.5 supports up to {INKLING_MAX_PARALLEL} parallel slots; --parallel {s.parallel} will be capped to {INKLING_MAX_PARALLEL}.", ""))
+        return out
+    if s.family == "qwen4-35b-a3b":
+        return qwen4_parallel_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
     cap = max_parallel(s.family, vendor)
     if int(s.parallel) > cap:
         out.append(Notice("warn", f"{s.parallel} requests at once is more than this engine runs on one card: it keeps {cap} (its batch window holds {cap} requests).",
@@ -441,6 +594,95 @@ def expert_skip_applies(s: LaunchSettings, comp) -> bool:
         return False
 
 
+def nemochonk_mtp_choice(s: LaunchSettings) -> str | None:
+    """Effective DMTP-5 choice for NemoChonk (PR #10370): explicit --mtp on|off wins, else --drafting mtp|on (Docker DRAFTING=mtp) -> 'on' and --drafting off -> 'off'."""
+    if s.mtp in ("on", "off"):
+        return s.mtp
+    d = str(s.drafting or "").strip().lower()
+    if d in ("mtp", "on"):
+        return "on"
+    if d == "off":
+        return "off"
+    return None
+
+
+def _cards_unified(cards, vendor: str | None = None) -> bool:
+    """True when the usable cards for `vendor` are unified memory / UMA (e.g., Strix Halo gfx1151, #10561)."""
+    if not cards:
+        return False
+    v = str(vendor or "").lower()
+    matching = [c for c in cards if isinstance(c, dict) and str(c.get("vendor") or "").lower() in ("", v) and c.get("usable", True)]
+    if not matching:
+        matching = [c for c in cards if isinstance(c, dict)]
+    if not matching:
+        return False
+    if any(c.get("unified_gb") or c.get("uma") or c.get("unified_memory") for c in matching):
+        return True
+    return all(bool(c.get("integrated")) for c in matching)
+
+
+def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
+    """NemoChonk-Nano-95B-A7B: where the model will sit on this computer (strata_control/nemochonk_fit.py): one warning when part of it is read from the SSD or does not fit, the notes of a card of
+    another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error: recommend, never force."""
+    out: list[Notice] = []
+    if s.family != "nemochonk":
+        return out
+    try:
+        from strata_control import nemochonk_family, nemochonk_fit
+        build = str(s.model) if str(s.model) in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD
+        gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
+        mac = str(vendor or "").lower() == "apple"
+        is_unified = bool(unified or mac or _cards_unified(cards, vendor))
+        plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
+        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
+                               vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
+                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
+    except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
+        return out
+    backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+    if not nemochonk_family.backend_shipped(backend):         # THE switch (nemochonk_family.SHIPPED_BACKENDS)
+        out.append(Notice("warn", nemochonk_family.not_shipped_words(backend), "It will not start on this computer in this release."))
+    if not p["fits"]:
+        out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B {build}: {p['words']}.", "The engine would stop at the start with this choice: close other programs, add memory or take a smaller context."))
+    elif p["tier"] == "nvme":
+        out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B {build}: {p['words']}.", "It runs, slowly: the Compact build or more RAM or video memory makes it faster."))
+    for w in p["warnings"]:
+        if "No graphics card" in w or "biggest" in w or "Multi-GPU peer mode" in w:
+            out.append(Notice("warn", w, ""))
+    return out
+
+
+def check_glimmer(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
+    """Meta Muse-Glimmer 1.5 30B: check backend availability and memory placement (never blocks)."""
+    out: list[Notice] = []
+    if s.family != "glimmer":
+        return out
+    try:
+        from strata_control import glimmer_family, glimmer_fit
+        backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+        if not glimmer_family.backend_shipped(backend):
+            out.append(Notice("warn", glimmer_family.not_shipped_words(backend), "It will not start on this computer in this release."))
+        build = glimmer_family.resolve_build(s.model) or glimmer_family.DEFAULT_BUILD
+        n_gpus = 2 if (cards and len([c for c in cards if c.get("usable", True)]) >= 2) else 1
+        row = glimmer_fit.fit_row(
+            build, float(vram_gb or 0.0), float(ram_gb or 32.0),
+            context=int(s.context or glimmer_family.DEFAULT_CONTEXT),
+            parallel=int(s.parallel or 1),
+            is_uma=bool(unified or backend == "metal"),
+            gpus=n_gpus,
+            vision=s.vision not in ("off", "no"),
+            vision_mode=s.vision if s.vision in ("cpu", "gpu") else None,
+            draft=(True if s.mtp == "on" else False if s.mtp == "off" else None),
+            kv=s.kv if s.kv in glimmer_family.KV_FORMATS else None,
+            backend=backend,
+        )
+        if not row["feasible"]:
+            out.append(Notice("warn", f"Meta Muse-Glimmer 1.5 {build}: may exceed available VRAM + RAM.", "Try GSQ-RCO-IQ2_XS or a smaller context."))
+    except Exception:                                         # noqa: BLE001
+        return out
+    return out
+
+
 def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
                  cards=None) -> list[Notice]:
     """Ling-3.2-Air: what the memory tier will be on this computer and what the person chose for it (strata_control/ling32_fit.py, the engine's planner): the tier and its
@@ -448,7 +690,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     is_ling = s.family == "ling-3.2-air"
-    chose = [n for n, v in (("--thinking", s.thinking if s.family != QWEN4_FAMILY else None), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
+    chose = [n for n, v in (("--thinking", s.thinking if s.family != QWEN4_FAMILY else None), ("--tier", s.tier if s.tier not in (None, "auto") and s.family != "nemochonk" else None), ("--vram-budget-gib", s.vram_budget if s.family != "nemochonk" else None),
                             ("--ram-budget-gib", s.ram_budget), ("--turbo-ssd", s.turbo_ssd or None)) if v]
     if not is_ling:
         if chose and s.family:
@@ -472,25 +714,10 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
             out.append(Notice("warn", f"Ling-3.2-Air on Intel Arc: {words}.", "The first start compiles the kernels for this card (a few minutes); later starts are quick."))
         if not ling32_family.SYCL_MTP_VERIFIED and s.mtp in (None, "auto"):
             out.append(Notice("warn", "Ling-3.2-Air on Intel Arc starts without MTP (the faster-writing helper is not verified on Intel yet).", "--mtp on asks for it."))
-    elif v == "amd":
-        out.append(Notice("warn", "Ling-3.2-Air on AMD: tested on Radeon RX 9070 and Strix Halo class cards (RDNA 4, gfx1201 and gfx1151); other cards run unverified, older ones use slow fallback kernels.",
-                          "Windows and Linux; the engine picks its kernels by the card."))
-    elif v == "apple":
-        low = ling32_family.metal_ram_below_advice(ram_gb)
-        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers; pictures are read on the Mac's GPU). " + ling32_family.metal_ram_advice(),
-                          (f"This Mac has {float(ram_gb):.0f} GB of memory: it is started anyway." if low else "")))
-    elif v and v not in ("nvidia", "cuda"):
+    elif v and v not in ("nvidia", "cuda", "amd", "apple"):
         out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
-    if v in ("nvidia", "cuda", "") and (old := old_nvidia_cards(cards)):                     # the owner (2026-12-02): V100 and GTX 10 are supported, with their honest speed
-        out.append(Notice("warn", f"{', '.join(str(c.get('name') or 'This card') for c in old)}: no tensor cores for this engine, so Ling-3.2-Air runs on it with plain kernels (its CUDA 12 package), slower than on an RTX 20 series or newer.",
-                          "It starts without any switch; the memory plan says how much of the model sits on the card."))
     if not adv["plan"]["ok"] and v != "apple":
         out.append(Notice("warn", adv["plan"]["error"], "The engine would stop at the start with this choice. Take --tier away to let Strata choose."))
-    elif adv["tier"] not in (None, "A") and v != "apple":              # a Mac has no tiers (its own notice above)
-        out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
-                          "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
-    if mtp_mode == "auto" and adv["tier"] == "B":           # the engine measures the card's link at start and loads the sidecar only over a fast one: said once, with the way to force or drop it
-        out.append(Notice("warn", ling32_fit.MTP_AUTO_NOTE, "--mtp on forces it, --mtp off leaves it out."))
     if s.mtp == "on":                                       # asked for by hand: what it is, and the licence (on by default it is part of the plan and says nothing more)
         out.append(Notice("warn", ling32_fit.MTP_NOTE if adv["tier"] in ("A", None) else ling32_fit.MTP_NOTE_TIERED, "Take --mtp on away (or --mtp off) to start without it."))
         if ling32_fit.mtp_small_card(vram_gb, bool(unified)):
@@ -512,18 +739,19 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     Qwen4-only flag (--ple) given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     if s.family != QWEN4_FAMILY:
-        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]
+        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort if s.family not in ("nemochonk", "glimmer") else None), ("--loop", s.loop if s.loop == "on" else None)) if v]
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out
-    if s.model in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"):      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
+    from strata_control import qwen4_family as _q4f                  # the GGUF builds: one list (qwen4_family.GGUF_BUILDS)
+    if s.model in _q4f.GGUF_BUILDS:      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
         return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
     be = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
     try:
         from strata_control import qwen4_family, qwen4_fit
         build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
         ple = str(s.ple).upper() if s.ple else None
-        adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=disk_free_gb, ctx=s.context, build=build,
+        adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=None if s.model_path else disk_free_gb, ctx=s.context, build=build,
                                ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be),
                                kv=qwen4_family.kv_word(s.kv, build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be)[0], kv_auto=not s.kv, backend=be)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
@@ -537,13 +765,11 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
             row = qwen4_fit.engine_pick(backend or "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
-            elif row.get("level") in ("experimental", "unverified"):                 # a card with an engine build but slower kernels or no run yet: said; "compiled" and "tested" say nothing
-                out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
-    if s.ple and str(s.ple).upper() == "Q8" and adv["mode"] == "drive":
-        out.append(Notice("warn", "The Q8_0 PLE table needs about 10 GB more memory than Q4 and this computer is short already.", "Take --ple away to let Strata choose."))
-    out += [Notice("warn", w, "") for w in adv["warnings"]]
-    if adv["mode"] == "hybrid":
-        out.append(Notice("warn", f"{adv['build']} will not sit wholly in video memory here: part of it is read from RAM ({adv['mode_words']}).", "A card with more video memory, or a smaller build, is faster."))
+    if s.model_path and disk_free_gb is not None:             # the person's own files are used where they are (#8261): only what is not beside them is a download
+        left = _qwen4_download_left_gb(s.model_path, adv["files"])
+        if left >= 0.05 and disk_free_gb < left + qwen4_fit.DISK_MARGIN_GB:
+            adv["warnings"].append(f"The download is {left:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
+    out += [Notice("warn", w, "") for w in adv["warnings"] if w.startswith("The download is")]      # only the disk-space line: no memory plan or fit notes
     if s.mtp == "on":
         out.append(Notice("warn", "MTP drafts several tokens per step: the model's own multi-token-prediction layer proposes them and the model checks them in one pass, so the answers are the same.",
                           "Take --mtp on away (or --mtp off) to start without it."))
@@ -551,18 +777,6 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         _, kv_note = qwen4_family.kv_word(s.kv, adv.get("build"), backend)
         if kv_note:
             out.append(Notice("warn", kv_note, ""))
-    elif adv.get("kv_stepped"):                               # nobody named a format: the default was stepped down so the context fits (qwen4_fit.kv_step_down)
-        out.append(Notice("warn", qwen4_fit.kv_step_note(adv["build"], qwen4_family.kv_default(adv["build"]), adv["kv"], s.context), "Take --context down, or name --kv, to choose it yourself."))
-    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), adv.get("build"), ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
-        out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
-    if adv.get("build") in qwen4_family.BUILDS:               # a .strata build: the engine has no MTP, pictures or server mode yet (qwen4_family.STRATA_BUILD_FLAG_READY)
-        if qwen4_family.uses_metal_converter(adv["build"], backend):          # a Mac: the draft layer and pictures work (the conversions run at install)
-            pass
-        else:
-            if not (qwen4_family.mtp_ready(adv["build"], backend) and qwen4_family.vision_ready(adv["build"])):
-                out.append(Notice("warn", qwen4_family.coming_note(adv["build"], backend), ""))
-            if qwen4_family.uses_standalone_host(adv["build"], backend) and not qwen4_family.strata_serve_ready():
-                out.append(Notice("warn", qwen4_family.STRATA_SERVE_NOTE, ""))
     if s.loop == "on":
         from strata_control import qwen4_family
         if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None and qwen4_family.build_of_gguf_file(s.model_path) is None:
@@ -574,9 +788,55 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     return out
 
 
+def _qwen4_download_left_gb(model_path: str, files: list[str]) -> float:
+    """What of a Qwen4 plan's `files` is not on this computer yet when the person gave their own files (--model-path: a file or its folder), in GB.  The file itself is the model;
+    the others (PLE table, Vision, MTP, Loop) count as there when they sit beside it.  Files that setup finds elsewhere in its own folders are counted as missing: the number only errs high."""
+    from strata_control import qwen4_fit
+    try:
+        path = Path(model_path).expanduser()
+        folder = path if path.is_dir() else path.parent
+        left = 0
+        for i, n in enumerate(files):
+            if i == 0 and path.is_file():                     # the build file is first in the plan; a file that is given is that build, whatever it is called
+                continue
+            ple_here = n in (qwen4_fit.ple_file_of(k) for k in qwen4_fit.PLE_BYTES) and any((folder / qwen4_fit.ple_file_of(k)).is_file() for k in qwen4_fit.PLE_BYTES)
+            if not (folder / n).is_file() and not ple_here:   # (either PLE table is a table: the plan's choice between them is not a download)
+                left += qwen4_fit.file_bytes(n)
+        return left / 1e9
+    except OSError:
+        return 0.0
+
+
+def _qwen4_standard_download_bytes(build) -> int:
+    """The download of `build` with its own word table, as setup counts it (shard 1, the table, the picture reader, the drafter's tensors): the total the full-precision extra is shown against."""
+    from strata_control import qwen4_family
+    from strata_control import qwen4_fit
+    files = qwen4_family.gguf_files(build)
+    return int(files["shard1"][1] or 0) + int(files["shard2"][1] or 0) + int(files["mmproj"][1] or 0) + int(qwen4_fit.gguf_mtp_fetch_bytes(build))
+
+
+def _qwen4_model_dirs(s: LaunchSettings) -> list:
+    """Where this launch's Qwen4 GGUF files are or go: the person's own folder, --data-dir's and the default data folder's models/qwen4-35b-a3b (for ple_have_in)."""
+    from strata_control import qwen4_family
+    out = []
+    if s.model_path:
+        p = Path(s.model_path).expanduser()
+        out.append(p if p.is_dir() else p.parent)
+    if s.data_dir:
+        out.append(Path(s.data_dir).expanduser() / "models" / qwen4_family.FAMILY)
+    try:
+        from strata_control.drafting import default_data_dir
+        d = default_data_dir()
+        if d:
+            out.append(Path(d) / "models" / qwen4_family.FAMILY)
+    except Exception:                                        # noqa: BLE001 - a notice never fails on this
+        pass
+    return out
+
+
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
-    """Qwen4-35B-A3B's Unsloth GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS; community-supported; the same engine, one rule for all three): the card's engine row, a plain line when the memory is short (the trunk goes on the card,
-    the PLE table in shard 2 into RAM), the --ple word that does not apply, and the Loop help.  Numbers are qwen4_fit's GGUF_* estimates."""
+    """Qwen4-35B-A3B's GGUF builds (Unsloth's UD-* and ISTA-DASLab's GSQ-RCO-*; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
+    the --ple word that does not apply, and the Loop help."""
     out: list[Notice] = []
     try:
         from strata_control import qwen4_family, qwen4_fit
@@ -586,11 +846,12 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
         kv = qwen4_family.kv_word(s.kv, build, gbe)[0]
         if not s.kv:                                          # nobody named a K/V format: int8, stepped down while the context does not fit (qwen4_fit.kv_step_down); a Mac has int8 only
             kv, _ = qwen4_fit.kv_step_down(build, s.context, vram_gb, ram_gb, kv=kv, unified=bool(unified), mtp=s.mtp != "off", ready=qwen4_family.kv_choices(build, gbe))
-        _need, total, mode = qwen4_fit.gguf_plan(vram_gb, ram_gb, unified=bool(unified), ctx=s.context, mtp=s.mtp != "off", kv=kv, build=build)       # the one rule (qwen4_fit.gguf_plan)
-        short = mode == "drive"
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
+    why_hidden = qwen4_family.gsq_hidden(build, gbe)          # a GSQ-RCO build (ISTA-DASLab's GGUFs): only where the engine has the kernels for its expert types (NVIDIA / AMD, engine 0.1.76 or newer)
+    if why_hidden:
+        out.append(Notice("warn", why_hidden + ".", "Choose another build."))
     if s.kv:                                                  # the K/V word: one plain line when this build / card does not take it (on a Mac: int8 is the only format)
         _, kv_note = qwen4_family.kv_word(s.kv, build, gbe)
         if kv_note:
@@ -600,15 +861,16 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
             row = qwen4_fit.engine_pick("hip" if v == "amd" else "sycl" if v == "intel" else "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
-            elif row.get("level") in ("experimental", "unverified"):
-                out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
-    out.append(Notice("warn", f"{title} is community-supported: the engine reads Unsloth's file as it is, and setup prepares it for the engine first, which takes a few minutes.", ""))
-    if short:
-        out.append(Notice("warn", f"{title} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so it may not load or may be very slow.",
-                          "Compact, Balanced or Ultra fit a smaller computer."))
-    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), build, ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
-        out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
-    if s.ple:
+    if s.ple in ("default", "bf16") and qwen4_family.gguf_ple_options(build):          # the word table choice of the kquants builds and GSQ-RCO-IQ3_S: what it costs, and the one line when this PC streams it
+        if s.ple == "bf16":
+            have = qwen4_family.ple_have_in(build, _qwen4_model_dirs(s))
+            extra = qwen4_family.ple_download_extra_bytes(build, "bf16", have)          # THE figure (the app's option and total, setup's question use the same function)
+            note = qwen4_fit.ple_stream_note(build, "bf16", None if unified else vram_gb, ram_gb, unified=bool(unified), mac=v == "apple", ctx=s.context, kv=kv)
+            total = _qwen4_standard_download_bytes(build)
+            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}. {qwen4_family.PLE_BF16_LINE} {qwen4_family.ple_extra_words(extra, total)}.", note or ""))
+    elif s.ple in ("default", "bf16"):
+        out.append(Notice("warn", f"--ple {s.ple} is not offered for {title}: it runs with its own PLE table.", ""))
+    elif s.ple:
         out.append(Notice("warn", f"--ple is not used with {title}: its PLE table is in the second file.", ""))
     if s.loop == "on":
         gbe = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
@@ -619,15 +881,39 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     return out
 
 
+def trained_context(s: LaunchSettings) -> int | None:
+    """The context the selected model was trained on: the family module's MAX_CONTEXT when it declares one
+    (NemoChonk and Qwen4 1M; Ling-3.2-Air 256K; Inkling-2-Mini's number lives in inkling_fit.MAX_CONTEXT). None for a family that declares none
+    (the Flash-Next shared table): check_context keeps its 256K rule there, the one setup extends with rope scaling."""
+    try:
+        if s.family == "nemochonk":
+            from strata_control import nemochonk_family
+            return int(nemochonk_family.MAX_CONTEXT)
+        if s.family == "qwen4-35b-a3b":
+            from strata_control import qwen4_family
+            return int(qwen4_family.MAX_CONTEXT)
+        if s.family == "ling-3.2-air":
+            from strata_control import ling32_family
+            return int(ling32_family.MAX_CONTEXT)
+        if s.family == "inkling-2-mini":
+            from strata_control import inkling_fit
+            return int(inkling_fit.MAX_CONTEXT)
+    except Exception:                                        # noqa: BLE001 - a family module that is not there stays on the 256K rule
+        return None
+    return None
+
+
 def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> list[Notice]:
     out: list[Notice] = []
     if is_hy4_gguf(s):
         if s.context and s.context > 131072:
             out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
         return out
-    if s.context is not None and s.context > 262144:
-        out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on (256K).",
-                          "Setup adds rope scaling for it (experimental); answers may get less reliable."))
+    declared = trained_context(s)
+    trained = declared if declared is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
+    if s.context is not None and s.context > trained:
+        out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on ({context_label(trained)}).",
+                          "" if declared is not None else "Setup adds rope scaling for it (experimental); answers may get less reliable."))
     if max_fit_tokens and s.context and s.context > max_fit_tokens:
         out.append(Notice("warn", f"{context_label(s.context)} is bigger than this computer's memory comfortably holds.",
                           f"{context_label(max_fit_tokens)} is the recommended size."))
@@ -661,6 +947,35 @@ def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
         k, v = split_setting(p)
         out[k] = v
     return out
+
+
+def unknown_set_flag_note(key: str, engine_flags: list[str]) -> str:
+    """The sentence for a `--set` name the engine's own list does not have: what happened to the setting and, when the list has one,
+    the closest name it does (the same suggestion params.check_name makes for the Advanced screen)."""
+    near = closest(key, list(engine_flags))
+    return (f"This engine does not list {key}, so --set {key[2:]} was dropped and the launch continues without it."
+            + (f" Did you mean {near}?" if near else ""))
+
+
+def split_set_flags(extra: dict[str, str], set_keys: tuple[str, ...], engine_flags: list[str] | None,
+                    server_options: frozenset[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
+    """The Advanced entries this launch applies, checked against the engine's own flag list (the read `strata tune` uses,
+    params.flag_list): a name the engine does not list is never fabricated into an engine flag — it is dropped here and named in
+    the warning the caller says, the documented "unknown names get a warning, not a refusal" (`strata launch --set`). Only the
+    names --set and the Advanced screen supplied are checked (set_keys): Strata's own flags for the family are not the person's
+    to mistype, and server options and STRATA_* environment names are not engine flags. `engine_flags` None (the engine's list
+    cannot be read here): nothing is checked and everything passes — the engine's own "unknown argument" error stays the backstop."""
+    if not set_keys or not engine_flags:
+        return dict(extra), []
+    surface = set(engine_flags)
+    kept: dict[str, str] = {}
+    notes: list[str] = []
+    for key, value in extra.items():
+        if key in set_keys and key.startswith("--") and key not in surface and key not in server_options:
+            notes.append(unknown_set_flag_note(key, engine_flags))
+        else:
+            kept[key] = value
+    return kept, notes
 
 
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
@@ -719,14 +1034,26 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             value = getattr(s, key)
             if value is not None:
                 parts.append(f'--{key.replace("_", "-")} "{value}"')
+        if s.engram_path:
+            parts.append(f'--engram "{s.engram_path}"')
+        if s.engram_quant:
+            parts.append(f"--engram-quant {s.engram_quant}")
         if s.resident_experts:
             parts.append("--resident-experts")
+        if s.kv_resident is not None:
+            parts.append(f"--kv-resident {s.kv_resident}")
+        if s.kv_grow is True:
+            parts.append("--kv-grow")
+        elif s.kv_grow is False:
+            parts.append("--no-kv-grow")
         if s.context:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
             parts.append(f"--kv {s.kv}")
         if s.vision:
             parts.append(f"--vision {s.vision}")
+        if s.vision_tokens is not None:
+            parts.append(f"--vision-tokens {s.vision_tokens}")
         if s.parallel:
             parts.append(f"--parallel {s.parallel}")
         if s.mtp:

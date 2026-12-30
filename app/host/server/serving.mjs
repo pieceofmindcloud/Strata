@@ -15,6 +15,9 @@ export function setTunnel(value) { tunnel = value; emit(); }
 const tunnelActive = () => ['starting', 'connected', 'stopping'].includes(tunnel.status);
 let sharing = { active: false, url: null };
 export function setSharing(value) { sharing = value; emit(); }
+/** #8065: the person's own choice of the LAN sharing switch (on or off) is kept, so the app brings sharing back up after a restart or a reboot. Nothing is shared that was not switched on by the person; a fresh install has no value (off). */
+export function rememberSharing(on) { const s = getStore(); update({ serving: { ...(s.serving ?? {}), shareOnStart: on === true } }); }
+export const sharingWasOn = () => getStore().serving?.shareOnStart === true;
 let port = 8080;
 let running = false;
 let bindHost = '127.0.0.1';
@@ -177,6 +180,14 @@ export function open({ client, endpoint, tokensIn = null, model, instanceId, gpu
   }
   emit();
   return entry;
+}
+
+/** Work of the agent on a local model (a turn, a summary, a helper), open until the function it gives is called. */
+export function openTurn({ client, instance, cancel }) {
+  const started = Date.now();
+  const { id } = open({ client, endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: instance.gpus.map(String), cancel });
+  mark(id, { state: 'generating' });
+  return (tokensOut, error) => finish(id, { tokensOut, durationMs: Date.now() - started, error });
 }
 
 export function mark(id, patchObj) {

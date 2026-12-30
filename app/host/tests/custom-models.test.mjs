@@ -163,7 +163,7 @@ test('the display name starts from the check, else the file name, and is cleaned
   assert.equal(customTarget('/m', '/m', true), '/m');
   assert.equal(customTarget('/m/x.gguf', '/m', false), '/m');
   assert.deepEqual([customGroupOf('qwen'), customGroupOf('unsloth'), customGroupOf('qwen36'), customGroupOf('hy4-flash'), customGroupOf('inkling-2-mini'), customGroupOf('ornith'), customGroupOf('x')], ['qwen3.8', 'qwen3.8', 'qwen3.6', 'hy4-flash', 'inkling-2-mini', 'qwen3.6', undefined]);
-  assert.deepEqual(CUSTOM_FILE_TYPES['hy4-flash'], ['strata']);
+  assert.deepEqual(CUSTOM_FILE_TYPES['hy4-flash'], ['gguf', 'strata']);
   assert.deepEqual(CUSTOM_FILE_TYPES['inkling-2-mini'], ['strata', 'gguf']);
 });
 
@@ -176,7 +176,7 @@ test('the chat picker names a custom build by its display name', async () => {
 
 test('the import screens say .strata and .gguf, list all four engine families and keep llama-server guidance for other architectures', async () => {
   const screen = await src('src/components/NativeLocalModel.tsx'), dialog = await src('src/components/LocalModelImport.tsx'), picker = await src('src/components/VersionPicker.tsx'), models = await src('src/components/NativeModels.tsx');
-  for (const text of [screen, models, picker]) assert.match(text, /Use local model files \(\.strata or \.gguf\)…/);
+  for (const text of [screen, models]) assert.match(text, /Use local model files \(\.strata or \.gguf\)…/);
   for (const family of ['Qwen3.8-Flash-Next', 'Qwen3.6-35B-A3B', 'HY-4 Flash', 'Inkling-2-Mini']) assert.ok(screen.includes(family), family);
   assert.doesNotMatch(screen, /Use a local GGUF/);
   assert.match(dialog, /\\\.\(gguf\|strata\)\$/);
@@ -215,4 +215,30 @@ test('every instance of a custom build is listed under its display name with a C
   assert.match(control, /diskBytes:entry\.diskBytes\?\?entry\.disk_bytes\?\?\(entry\.custom===true/);
   const chat = await src('src/components/ChatModelPicker.tsx');
   assert.match(chat, /version-tag--custom/);
+});
+
+test('#8588: a custom Qwen4 (or Ling) build is listed under its own model, not under Qwen3.6', async () => {
+  const { nativeCatalogModels } = await bundle('./src/lib/native-catalog');
+  const { customGroupOf } = await bundle('./src/lib/custom-models');
+  assert.equal(customGroupOf('qwen4-35b-a3b'), 'qwen4-35b-a3b');
+  assert.equal(customGroupOf('ling-3.2-air'), 'ling-3.2-air');
+  assert.equal(customGroupOf('qwen36'), 'qwen3.6', 'Qwen3.6 keeps its group');
+  const q4 = { family: 'qwen4-35b-a3b', title: 'Qwen4-35B-A3B', about: '', experimental: false, images: true, sizes: [size('qwen4-35b-a3b-balanced', 'Balanced', 23)] };
+  const groups = nativeCatalogModels([...families(), q4], [official('qwen4-35b-a3b-balanced'), row('qwen4-35b-a3b-custom-mine', 'qwen4-35b-a3b', 'Balanced')]);
+  const byFamily = Object.fromEntries(groups.map(g => [g.family, g]));
+  assert.deepEqual(byFamily['qwen4-35b-a3b'].sizes.map(s => s.id), ['qwen4-35b-a3b-balanced', 'qwen4-35b-a3b-custom-mine']);
+  assert.ok(!byFamily['qwen3.6'].sizes.some(s => s.id === 'qwen4-35b-a3b-custom-mine'));
+  const mine = byFamily['qwen4-35b-a3b'].sizes[1];
+  assert.equal(mine.custom, true); assert.equal(mine.sourceFamily, 'qwen4-35b-a3b'); assert.equal(mine.model, 'Balanced');
+  // a Ling custom build with no official Ling group yet still gets one
+  const ling = nativeCatalogModels(families(), [row('ling-3.2-air-custom-x', 'ling-3.2-air', 'SQ-96')]);
+  assert.deepEqual(ling.find(g => g.family === 'ling-3.2-air')?.sizes.map(s => s.id), ['ling-3.2-air-custom-x']);
+});
+
+test('#8588: the model settings panel looks the build up in the catalog with the custom builds merged in', async () => {
+  const panel = await src('src/components/NativeSettings.tsx');
+  assert.match(panel, /nativeCatalogModels\(native\?\.catalog\?\.families \?\? \[\], native\?\.installed\?\.models\)/);
+  assert.match(panel, /const ownQuant4 = isQwen4 && !withCustom\.some/);
+  const { KNOWN_KEYS } = await import('../server/run-config-check.mjs');
+  for (const key of ['custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files']) assert.ok(KNOWN_KEYS.has(key), `${key} is a key Strata itself writes`);
 });

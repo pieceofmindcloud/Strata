@@ -134,7 +134,30 @@ public:
     int64_t slot_guard() const { return guard_; }
     /// A sized slot's arena bytes: the blob plus the guard, 256-byte aligned.
     static int64_t slot_stride(int64_t blob, int64_t guard = 0) { return (blob + guard + 255) / 256 * 256; }
-    bool segmented() const { return !segs_.empty(); }
+    bool segmented() const {
+#if defined(STRATA_Q4_LITE)
+        return !segs_.empty() || arena_mode_ == ArenaMode::VmmUnified || arena_mode_ == ArenaMode::BankedSlabs;
+#else
+        return !segs_.empty();
+#endif
+    }
+#if defined(STRATA_Q4_LITE)
+    bool banked() const { return arena_mode_ == ArenaMode::BankedSlabs; }
+    bool vmm_unified() const { return arena_mode_ == ArenaMode::VmmUnified; }
+    bool vmm_chunk_shrunk(int64_t chunk) const {
+        return chunk >= 0 && (size_t) chunk < vmm_shrunk_.size() && vmm_shrunk_[(size_t) chunk] != 0;
+    }
+    /// Per-slot byte offsets relative to `device_slot(0)` for GPU kernel addressing (handles non-contiguous BankedSlabs).
+    const uint64_t* device_slot_offsets() const {
+        if (arena_mode_ == ArenaMode::BankedSlabs) return dev_off_.empty() ? nullptr : dev_off_.data();
+        return slot_offsets();
+    }
+    uint64_t layout_epoch() const { return layout_epoch_; }
+    bool zero_all();
+    /// Maximum contiguous byte span from `first_slot` to the end of `live_slots_` (always whole tail in contiguous/VMM,
+    /// single-slab tail only in BankedSlabs).
+    uint64_t contiguous_tail_bytes(int64_t first_slot) const;
+#endif
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
@@ -148,6 +171,8 @@ public:
     bool grow(int64_t want_bytes, std::string& err);
     /// The number of leading slots that fit wholly inside the first `bytes` bytes.
     int64_t slots_within(int64_t bytes) const;
+    /// Exact `slots()` that `shrink(keep_bytes)` would leave (segment-aligned), without mutating the cache.
+    int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
 
@@ -165,6 +190,15 @@ public:
         residency_[(size_t) layer * n_expert_ + new_expert] = old;
         old = kNotResident;
     }
+#if defined(STRATA_HAVE_Q4S)
+    /// Publish a cross-layer replacement after its slot copy has completed (used when Q4S variable-size victims
+    /// must be chosen from another layer whose slot capacity >= candidate blob bytes).
+    void replace_any(int64_t old_layer, int32_t old_expert, int64_t new_layer, int32_t new_expert) {
+        auto& old = residency_[(size_t) old_layer * n_expert_ + old_expert];
+        residency_[(size_t) new_layer * n_expert_ + new_expert] = old;
+        old = kNotResident;
+    }
+#endif
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
@@ -200,6 +234,11 @@ public:
     /// orders it.  Returns false if the indices are out of range rather than reading past the arena.
     /// `bytes` (plan v0.3 P6): the blob's own size when it is smaller than the slot (a native pack); 0 = the slot.
     bool fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes = 0);
+#if defined(STRATA_HAVE_Q4S)
+    /// Asynchronous multi-part copy on `stream` (mirrors `fill_slot_queued_parts`): each `parts[i].n` bytes at
+    /// `parts[i].p` land at byte `parts[i].at` of `slot`. Checks `slot_capacity(slot) >= max_end`.
+    bool fill_slot_parts(int32_t slot, const BlobPart* parts, int n, void* stream, std::string& err);
+#endif
 
     /// **THE SAME COPY, BUT BLOCKING, AND THE PROFILE FILL NEEDS IT.**  `fill_slot` is asynchronous because on
     /// the token path the fill and the kernel that reads it are ordered by one stream and waiting would be a
@@ -245,10 +284,35 @@ public:
     /// (null otherwise, or for a bad slot).  Uniform slots too: their stride is the largest blob.
     uint8_t* slot_tail(int32_t s, uint64_t blob, uint64_t need) const {
         if (s < 0 || s >= slots_ || base_ == nullptr) return nullptr;
+#if defined(STRATA_Q4_LITE)
+        const uint8_t* p = device_slot(s);
+        return (p != nullptr && slot_room(s) >= blob + need) ? const_cast<uint8_t*>(p) + blob : nullptr;
+#else
         return slot_room(s) >= blob + need ? base_ + slot_offset(s) + blob : nullptr;
+#endif
     }
 
 private:
+#if defined(STRATA_Q4_LITE)
+    enum class ArenaMode : uint8_t { Contiguous = 0, SegmentedLegacy = 1, VmmUnified = 2, BankedSlabs = 3 };
+    bool should_use_banked_slabs() const;
+    bool open_vmm_unified(uint64_t want, std::string& err);
+    bool open_banked(const std::vector<int64_t>& slot_strides, int64_t uniform_count, int64_t uniform_blob,
+                     int64_t n_layers, int64_t n_expert, std::string& err);
+    void release_banked();
+    void refresh_banked_dev_offsets(int64_t slab_idx);
+    ArenaMode arena_mode_ = ArenaMode::Contiguous;
+    std::vector<uint8_t> vmm_shrunk_;      ///< VmmUnified: 1 where shrink() unmapped chunk (distinct from --kv-grow)
+    std::vector<uint8_t*> slabs_;          ///< BankedSlabs: independent device slabs (nullptr when shrunk)
+    std::vector<int64_t> slab_bytes_;      ///< BankedSlabs: byte capacity of each slab
+    std::vector<int64_t> slab_start_slot_; ///< BankedSlabs: first slot index in slab k
+    std::vector<int64_t> slab_end_slot_;   ///< BankedSlabs: one-past-last slot index in slab k
+    std::vector<int32_t> slot_slab_;       ///< BankedSlabs: slab index holding slot s
+    std::vector<uint64_t> slot_in_slab_;   ///< BankedSlabs: byte offset of slot s within its slab
+    std::vector<uint64_t> dev_off_;        ///< BankedSlabs: (uintptr_t)slot_ptr - (uintptr_t)base_
+    int64_t live_slabs_ = 0;               ///< BankedSlabs: leading live slabs [0, live_slabs_)
+    uint64_t layout_epoch_ = 0;            ///< incremented whenever BankedSlabs changes device pointers
+#endif
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
     uint8_t* blocking_staging_ = nullptr;
@@ -268,6 +332,9 @@ private:
     std::vector<int64_t> seg_size_;     ///< #533: each segment's size (the last one may be shorter)
     int64_t mapped_segs_ = 0;           ///< #533: segments [0, mapped_segs_) are backed
     std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (set_vmm)
+#if defined(_WIN32)
+    std::shared_ptr<class SyclFixedExpertArena> sycl_fixed_arena_;
+#endif
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;

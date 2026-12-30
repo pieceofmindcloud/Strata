@@ -112,7 +112,7 @@ class CarryOver(unittest.TestCase):
             p = Path(d) / "strata-x.json"
             p.write_text("{cut off", encoding="utf-8")
             quiet(setup.write_setup_config, p, {"exe": "e", "args": []})
-            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"exe": "e", "args": [], "args_written": []})
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"exe": "e", "args": [], "args_written": [], "state_epoch": setup.state_epoch.CURRENT})
             self.assertEqual((Path(d) / "strata-x.json.bak").read_text(encoding="utf-8"), "{cut off")
 
     def test_display_tip_and_typed_ahead_flush(self):
@@ -178,8 +178,30 @@ class CarryOver(unittest.TestCase):
             p = Path(d) / "strata-x.json"
             quiet(setup.write_setup_config, p, {"exe": "new"}, src)
             self.assertEqual(json.loads(p.read_text(encoding="utf-8")),
-                             {"exe": "new", "mcp_servers": {"a": {"command": "x"}}})
+                             {"exe": "new", "mcp_servers": {"a": {"command": "x"}}, "state_epoch": setup.state_epoch.CURRENT})
             self.assertFalse((Path(d) / "strata-x.json.bak").exists())   # nothing here was replaced
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "an arm64 Linux machine")
+class OneMemory(unittest.TestCase):
+    """#4559: on a Jetson AGX Thor the experts are mapped, not copied into the memory the GPU's cache needs."""
+
+    def run_setup(self, name, arch):
+        gpu = {"index": 0, "name": name, "vram_gb": 116.8, "arch": arch, "driver": "580.00", "uma": True,
+               "dedicated_gb": 0.0, "shared_gb": 116.8}
+        code, out, cfg, _ = install(122.8, [gpu], ["--family", "qwen", "--model", "IQ3_S", "--no-start"],
+                                    extra=[unittest.mock.patch.object(setup, "is_arm64", lambda: True)])
+        self.assertEqual(code, 0, out)
+        return cfg["args"]
+
+    def test_a_thor_maps_the_experts_without_the_sparks_measured_settings(self):
+        thor, spark = self.run_setup("NVIDIA Thor", "110"), self.run_setup("NVIDIA GB10", "121")
+        self.assertEqual(thor.count("--mmap-experts"), 1)
+        self.assertEqual(spark.count("--mmap-experts"), 1)
+        self.assertEqual(thor[thor.index("--prefill") + 1], "auto")
+        self.assertEqual(spark[spark.index("--prefill") + 1], "auto:32768")
+        self.assertNotIn("--mtp-q4", thor)
+        self.assertIn("--mtp-q4", spark)
 
 
 class NoBrowser(unittest.TestCase):
