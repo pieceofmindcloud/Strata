@@ -19687,7 +19687,8 @@ int main(int argc, char** argv) {
         auto pcie_num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
         // a layer split's hand-off buffers (and its pipelined windows) hold kVerifyMaxT rows: --lookup-max-t stops there
-        if (n_stages > 1 && o.spec > strata::kernels::kVerifyNarrowT) {
+        // (a --stage-layers stage too: its link to the other process is the same hand-off)
+        if ((n_stages > 1 || stage_mode) && o.spec > strata::kernels::kVerifyNarrowT) {
             std::fprintf(stderr, "strata serve: --lookup-max-t %d: a layer split's windows stop at %d tokens\n",
                          o.lookup_max_t, strata::kernels::kVerifyNarrowT);
             o.spec = strata::kernels::kVerifyNarrowT;
